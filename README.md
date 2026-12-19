@@ -6,7 +6,7 @@
 
 - **Live Demo:** https://vanikhata.vercel.app/
 - **Source Code:** https://github.com/swayamshoubinsahoo/VaniKhata
-- **Built by:** Swayam Shoubin Sahoo · Team Swayam
+- **Built by:** Swayam Shoubin Sahoo
 
 ---
 
