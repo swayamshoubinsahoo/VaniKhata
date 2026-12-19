@@ -1,6 +1,9 @@
+import json
 import os
 import re
 import sqlite3
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -20,6 +23,50 @@ app.add_middleware(
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = "/tmp/vanikhata.db" if os.getenv("VERCEL") else str(BASE_DIR / "vanikhata.db")
+
+# Geniffy Persistent Memory Configuration
+GENIFFY_API_KEY = os.getenv("GENIFFY_API_KEY", "").strip()
+GENIFFY_BASE_URL = os.getenv("GENIFFY_BASE_URL", "https://api.geniffy.ai/v1").rstrip("/")
+
+
+def geniffy_request(endpoint: str, payload: dict) -> Optional[dict]:
+    """Send a lightweight JSON POST to Geniffy without extra dependencies."""
+    if not GENIFFY_API_KEY:
+        return None
+    url = f"{GENIFFY_BASE_URL}/{endpoint.lstrip('/')}"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {GENIFFY_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
+        return None
+
+
+def geniffy_briefing(query: str) -> Optional[dict]:
+    """Recall past shop context (regular customers, udhaar, orders) before acting."""
+    return geniffy_request("briefing", {"query": query, "namespace": "vanikhata_shop"})
+
+
+def geniffy_remember(content: str, category: str = "general") -> Optional[dict]:
+    """Persist new shop events so VaniKhata learns across sessions."""
+    return geniffy_request(
+        "remember",
+        {
+            "content": content,
+            "namespace": "vanikhata_shop",
+            "metadata": {"category": category, "timestamp": datetime.now().isoformat()},
+        },
+    )
+
 
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 conn.row_factory = sqlite3.Row
@@ -133,6 +180,15 @@ def serve_home():
     return FileResponse(str(BASE_DIR / "index.html"))
 
 
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "service": "VaniKhata",
+        "geniffy_configured": bool(GENIFFY_API_KEY),
+    }
+
+
 @app.get("/api/state")
 def get_state():
     ensure_seeded()
@@ -147,6 +203,7 @@ def get_state():
         "orders": order_rows,
         "shifts": shift_rows,
         "labor": labor_rows,
+        "geniffy_enabled": bool(GENIFFY_API_KEY),
     }
 
 
@@ -158,6 +215,9 @@ def process_command(req: CommandRequest):
     lower = norm.lower()
     replies = []
     ts = now_str()
+
+    # Step 1: Recall persistent shop context from Geniffy before acting
+    memory_context = geniffy_briefing(raw)
 
     stop_words = {"kal", "order", "kar", "ke", "ka", "ki", "ko", "aur", "liye", "कल", "ऑर्डर", "कर", "के", "का", "की", "को", "और", "लिए", "आज"}
     words = [w for w in re.split(r"[\s,।]+", norm) if len(w) > 1 and not w.isdigit()]
@@ -174,6 +234,7 @@ def process_command(req: CommandRequest):
             (staff, "Lunch Relief & Counter Duty", "02:00 PM Slot", "Updated"),
         )
         replies.append(f"{staff} की शिफ्ट और ब्रेक अपडेट कर दी गई है।")
+        geniffy_remember(f"Shift updated for {staff} at {ts}: Lunch Relief & Counter Duty", category="shift")
 
     elif any(k in lower for k in ["jama", "paid", "de diye", "जमा", "दिए", "clear"]):
         row = None
@@ -187,6 +248,7 @@ def process_command(req: CommandRequest):
         if row:
             cur.execute("UPDATE udhaar SET status = 'Paid' WHERE id = ?", (row["id"],))
             replies.append(f"{row['name']} के ₹{row['amount']} जमा कर लिए गए हैं।")
+            geniffy_remember(f"Udhaar settled by {row['name']} for INR {row['amount']} at {ts}", category="payment")
 
     elif any(k in lower for k in ["udhaar", "उधार", "likh", "लिख", "rupaye", "रुपये", "रुपए"]) or (
         person and person.lower() not in {"doodh", "दूध", "cheeni", "चीनी", "bread", "ब्रेड", "adrak", "अदरक"}
@@ -201,6 +263,7 @@ def process_command(req: CommandRequest):
                 (cust, item_desc, amt, ts),
             )
             replies.append(f"{cust} के ₹{amt} उधार खाते में लिख दिए गए हैं।")
+            geniffy_remember(f"Udhaar added for {cust}: INR {amt} ({item_desc}) at {ts}", category="udhaar")
 
     catalog = [
         (["doodh", "milk", "दूध", "দুধ"], "Full Cream Milk", "Maa Tara Dairy Farm"),
@@ -219,19 +282,27 @@ def process_command(req: CommandRequest):
                     (label, qty, vendor, ts),
                 )
                 replies.append(f"{qty} {label} का ऑर्डर {vendor} को भेज दिया गया है।")
+                geniffy_remember(f"Supplier order placed: {qty} {label} from {vendor} at {ts}", category="order")
                 break
 
     conn.commit()
     if not replies:
         replies.append("आवाज़ समझ ली गई और खाता अपडेट कर दिया गया है।")
-    return {"reply": " ".join(replies), "state": get_state()}
+    return {
+        "reply": " ".join(replies),
+        "memory_briefing": bool(memory_context),
+        "state": get_state(),
+    }
 
 
 @app.post("/api/udhaar/{entry_id}/settle")
 def settle_udhaar(entry_id: int):
     ensure_seeded()
+    row = cur.execute("SELECT name, amount FROM udhaar WHERE id = ?", (entry_id,)).fetchone()
     cur.execute("UPDATE udhaar SET status = 'Paid' WHERE id = ?", (entry_id,))
     conn.commit()
+    if row:
+        geniffy_remember(f"Udhaar manually settled by {row['name']} for INR {row['amount']}", category="payment")
     return {"status": "ok", "state": get_state()}
 
 
@@ -252,6 +323,7 @@ def add_labor(req: WorkerRequest):
         ),
     )
     conn.commit()
+    geniffy_remember(f"Worker added: {req.worker or 'Raju Paswan'} ({req.trade}, {score})", category="labor")
     return {"status": "ok", "state": get_state()}
 
 
