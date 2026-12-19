@@ -264,3 +264,4 @@ def toggle_escrow(labor_id: int):
         cur.execute("UPDATE labor_matches SET escrow_locked = ? WHERE id = ?", (new_val, labor_id))
         conn.commit()
     return {"status": "ok", "state": get_state()}
+# Studio1 Buildathon 2026
